@@ -119,6 +119,28 @@ class StreamJsonKeptSessionsTest {
         assertThat(replies).hasSize(4);
     }
 
+    /**
+     * Started while the person types: the message then goes on that CLI. What was opened for it is let go once, when
+     * the turn begins; asking again while it waits starts nothing more.
+     */
+    @Test
+    void aCliStartedAheadTakesTheTurnThatFollows() throws Exception {
+        TenantContext.set("acme");
+        runner = new QoderCliAgentRunner(fake(false).toString(), 30);
+        runner.keepOverStreamJson(null, Duration.ofSeconds(10));
+        java.util.concurrent.atomic.AtomicInteger released = new java.util.concurrent.atomic.AtomicInteger();
+
+        assertThat(runner.prewarmChat(turn("q1", "persona"), released::incrementAndGet)).isTrue();
+        assertThat(runner.prewarmChat(turn("q1", "persona"), released::incrementAndGet)).as("one is waiting").isFalse();
+        assertThat(released).as("the second had nothing to hold").hasValue(1);
+
+        chat(turn("q1", "persona"));
+        chat(turn("q1", null));
+        assertThat(Files.readAllLines(dir.resolve("starts.log"))).hasSize(1);
+        assertThat(replies).hasSize(2).allMatch(r -> r.equals(replies.get(0)));
+        assertThat(released).as("let go when the turn began, once").hasValue(2);
+    }
+
     /** A CLI that doesn't answer a message on stdin costs one wait: that turn and the next run the ordinary way. */
     @Test
     void aCliThatSaysNothingToItsStdinMessageIsNotKeptAgain() throws Exception {

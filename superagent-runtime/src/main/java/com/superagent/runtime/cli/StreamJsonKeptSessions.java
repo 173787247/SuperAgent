@@ -119,6 +119,34 @@ final class StreamJsonKeptSessions {
         return true;
     }
 
+    /**
+     * Starts the session's CLI ahead of its next turn (see {@link com.superagent.core.chat.AgentRunner#prewarmChat}),
+     * unless one is kept for it already. It waits like any idle one, and is used if that turn comes in the same shape.
+     */
+    boolean prewarm(AgentRunRequest request, Runnable release) {
+        if (unsupported.contains(machine(request)) || !request.images().isEmpty()) {
+            return false;
+        }
+        synchronized (idleBySession) {
+            Kept there = idleBySession.get(request.sessionId());
+            if (there != null && there.alive()) {
+                return false;
+            }
+        }
+        Kept kept;
+        try {
+            kept = start(request, ClaudeWarmSessions.fingerprint(request));
+        } catch (IOException | IllegalArgumentException e) {
+            log.info("session {}: could not start {} ahead of the turn ({})", request.sessionId(), runner.command(),
+                    e.getMessage());
+            return false;
+        }
+        kept.release = release;
+        log.info("session {}: started {} {} ahead of the turn", request.sessionId(), runner.command(), kept.process.pid());
+        keep(request.sessionId(), kept);
+        return true;
+    }
+
     void closeAll() {
         List<Kept> all;
         synchronized (idleBySession) {
@@ -155,7 +183,10 @@ final class StreamJsonKeptSessions {
         kept.lastUsed = Instant.now();
         List<Kept> evicted = new ArrayList<>();
         synchronized (idleBySession) {
-            idleBySession.put(sessionId, kept);
+            Kept displaced = idleBySession.put(sessionId, kept);
+            if (displaced != null && displaced != kept) {
+                evicted.add(displaced); // started ahead while a turn ran on another: one per session
+            }
             var it = idleBySession.values().iterator();
             while (idleBySession.size() > max && it.hasNext()) {
                 evicted.add(it.next()); // least recently used first
@@ -220,6 +251,8 @@ final class StreamJsonKeptSessions {
         private final StringBuilder stderrTail = new StringBuilder();
         private boolean answeredBefore;
         private String conversation;
+        /** What was opened for a CLI started ahead of its turn (its own MCP grant): let go once a turn begins. */
+        private volatile Runnable release;
         private volatile Instant lastUsed = Instant.now();
         private volatile String worker;
 
@@ -245,6 +278,7 @@ final class StreamJsonKeptSessions {
             if (grants != null && token != null && current != null) {
                 grants.standIn(token, current); // the token it started with answers for this turn's grant
             }
+            letGo(); // started ahead: its own grant goes, so the token it holds answers only as this turn's
             cancellation.onCancel(this::close);
             ScheduledFuture<?> deadline = timer.schedule(this::close, runner.timeoutSeconds(), TimeUnit.SECONDS);
             boolean[] heard = {answeredBefore};
@@ -327,7 +361,16 @@ final class StreamJsonKeptSessions {
             }
         }
 
+        void letGo() {
+            Runnable r = release;
+            release = null;
+            if (r != null) {
+                r.run();
+            }
+        }
+
         void close() {
+            letGo();
             try {
                 in.close(); // the CLI ends when its input does
             } catch (IOException ignored) {
