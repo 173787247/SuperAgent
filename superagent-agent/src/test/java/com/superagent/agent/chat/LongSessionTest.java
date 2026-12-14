@@ -169,6 +169,12 @@ class LongSessionTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> onPcs.resolveModel(agent, "alice"))
                 .as("in the cloud: still the company's models only")
                 .isInstanceOf(com.superagent.core.error.ForbiddenException.class).hasMessageContaining("没有可用的大模型");
+
+        when(locations.forAgent("carl", "a1")).thenReturn("my_computer");
+        when(placement.runnersOnTheirComputer("carl")).thenReturn(List.of());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> onPcs.resolveModel(agent, "carl"))
+                .as("set to his computer, which isn't online: says so, not that the company has no models")
+                .isInstanceOf(com.superagent.worker.hub.MyComputerOfflineException.class).hasMessageContaining("你的电脑不在线");
     }
 
     /**
