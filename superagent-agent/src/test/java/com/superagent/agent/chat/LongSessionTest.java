@@ -194,9 +194,19 @@ class LongSessionTest {
         assertThat(bobs.reason()).isEqualTo(ChatSession.PLACE);
         assertThat(TenantContext.call("A", () -> chat.sessionForTurn(agent, "opus", false, "bob")).id()).isEqualTo(bobs.id());
 
+        // Bob talked to it on his computer meanwhile.
+        messages.add(new ChatMessage("b1", bobs.id(), MessageRole.USER, "接口改成分页", Instant.now(), "bob"));
+        messages.add(new ChatMessage("b2", bobs.id(), MessageRole.ASSISTANT, "好的，已改成分页", Instant.now()));
+        sessions.set(sessions.indexOf(bobs), bobs.touched());
+
         ChatSession alices = TenantContext.call("A", () -> chat.sessionForTurn(agent, "opus", false, "alice"));
-        assertThat(alices.workspaceDir()).as("back to the cloud workspace it had").isEqualTo("/tmp/ws");
-        assertThat(alices.id()).isNotIn("old", bobs.id());
+        assertThat(alices.id()).as("back to her own conversation in the cloud, its CLI context intact, not a new one")
+                .isEqualTo("old");
+        assertThat(sessions).hasSize(2);
+        assertThat(memory.missedSince(alices, who -> who.equals("bob") ? "Bob" : who))
+                .as("what Bob and the agent said meanwhile comes with her message")
+                .contains("[Bob]：接口改成分页", "好的，已改成分页");
+        assertThat(memory.missedSince(bobs.touched(), who -> who)).as("nothing new for Bob").isNull();
     }
 
     /** In the cloud every speaker's turn shares the one conversation and its workspace. */

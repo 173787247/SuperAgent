@@ -390,6 +390,11 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
             if (switching) {
                 memory.consolidateSoon(agent);
             }
+        } else if (!fits && ownEarlier(agent, model, runOn, speaker).isPresent()) {
+            // Members of a shared agent take turns on their own computers: each goes back to the conversation they
+            // had there, its CLI context intact; what the others said meanwhile comes with the message (see send).
+            current = ownEarlier(agent, model, runOn, speaker).get();
+            log.info("agent {} goes back to session {} for {}'s turn ({})", agent.id(), current.id(), speaker, runOn);
         } else if (!fits) {
             // Set to run elsewhere (the cloud, or this person's own computer): there, in the workspace it last had
             // there if it had one. Like any new session, it goes on from the agent's memory and recent messages.
@@ -516,6 +521,22 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
 
     private String runOn(String user, String agentId) {
         return runLocations == null ? com.superagent.worker.hub.RunLocations.CLOUD : runLocations.forAgent(user, agentId);
+    }
+
+    /**
+     * The conversation {@code speaker} last had with this agent where their turn runs now, on this model, that its CLI
+     * can resume: going back to it keeps its context, where a new one would rebuild it from memory on every change of
+     * speaker. The most recently used one, so a conversation rotated away (failures, overflow) is never picked again.
+     */
+    private Optional<ChatSession> ownEarlier(Agent agent, String model, String runOn, String speaker) {
+        if (placement == null || model == null) {
+            return Optional.empty();
+        }
+        return store.listSessionsByAgent(agent.id()).stream()
+                .filter(s -> s.status() == SessionStatus.ACTIVE && s.agentSessionId() != null && s.workspaceDir() != null
+                        && model.equals(s.model()) && s.updatedAt() != null)
+                .filter(s -> placement.fits(s.workspaceDir(), runOn, speaker) && placement.usable(s.workspaceDir()))
+                .max(Comparator.comparing(ChatSession::updatedAt));
     }
 
     /** The newest workspace this agent had where {@code runOn} puts {@code user}'s turns, that can still take runs. */
@@ -768,8 +789,8 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         if (delivered != null) {
             prompt = (text.isBlank() && attached.isEmpty() ? "" : prompt + "\n\n") + delivered.note();
         }
-        // In a shared agent the model must know who is asking, so it can tell the members' requests apart.
-        if (agent != null && !members.members(agent.id()).isEmpty()) {
+        // In a shared agent (a project's lead: every member's) the model must know who is asking, to tell their requests apart.
+        if (agent != null && (!members.members(agent.id()).isEmpty() || (projects != null && projects.isLead(agent.id())))) {
             prompt = "[" + displayName(user) + "]：" + prompt;
         }
 
@@ -800,7 +821,9 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         String agentMemory = agent == null ? null
                 : session.agentSessionId() == null ? chatMemoryContext(agent, userMessageId, user)
                 : compactChat ? memory.chatMemory(agent) : memory.read(agent);
-        String turnPrompt = prompt;
+        // A resumed conversation hasn't seen what was said in the agent's other ones since (a shared agent's members).
+        String missed = agent == null || session.agentSessionId() == null ? null : memory.missedSince(session, this::displayName);
+        String turnPrompt = missed == null ? prompt : missed + prompt;
         executor.execute(TenantContext.wrap(() -> {
             try {
                 // A person waits for this reply: on full Workers, a minute at most, then they're told they're busy.
@@ -903,7 +926,7 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         Agent agent = agentStore.find(agentId).orElse(null);
         ChatSession session = agent == null ? null : currentSession(agent.id()).orElse(null);
         if (session == null || !canAccess(session, user) || liveTurns.containsKey(agent.id()) || shuttingDown
-                || personalRuns == null || !personalRuns.ownerOf(session.workspaceDir()).filter(user::equals).isPresent()) {
+                || personalRuns == null) {
             return false;
         }
         AgentTurnCustomizer special = customizers == null ? null
@@ -915,9 +938,18 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
             return false; // no model to run: the message itself will say so
         }
         String runOn = runOn(user, agent.id());
-        if (memory.modelChanged(agent.id(), model) || (placement != null && (!placement.fits(session.workspaceDir(), runOn, user)
-                || !placement.usable(session.workspaceDir())))) {
+        if (memory.modelChanged(agent.id(), model)) {
             return false; // that turn starts another conversation
+        }
+        if (placement != null && (!placement.fits(session.workspaceDir(), runOn, user) || !placement.usable(session.workspaceDir()))) {
+            // A shared agent last spoken to elsewhere: their turn goes back to their own conversation, if they have one.
+            session = ownEarlier(agent, model, runOn, user).orElse(null);
+            if (session == null) {
+                return false; // that turn starts another conversation
+            }
+        }
+        if (!personalRuns.ownerOf(session.workspaceDir()).filter(user::equals).isPresent()) {
+            return false; // ahead of time only on their own computer
         }
         AgentType agentType = cliOf(model).orElse(session.agentType());
         AgentRunner runner = runners.get(agentType);
