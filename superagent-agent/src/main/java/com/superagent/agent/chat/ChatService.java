@@ -748,23 +748,9 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
             throw new IllegalStateException("No runner for agent type " + agentType);
         }
         String turnEffort = ReasoningEffort.check(agentType.cliName(), requestedEffort);
-        // Character first, then its project's shared context (every turn, so a resumed session sees it current),
-        // then the index of the agent's skills (their full text is read on demand).
-        String basePrompt;
-        if (special != null) {
-            basePrompt = special.systemPrompt(agent);
-        } else {
-            String skillIndex = skills.index(agent == null ? List.of() : skills.forAgent(agent.id(), agent.owner()), mcpGrants != null);
-            String requirementsNow = agent == null || requirementOverview == null ? null
-                    : requirementOverview.forAgent(agent.id(), user).orElse(null);
-            basePrompt = joinPrompt(joinPrompt(joinPrompt(joinPrompt(characterAndProject(agent, projects), requirementsNow), skillIndex),
-                            toolRules(mcpGrants != null)),
-                    worksInTasks(agent) ? ChatTaskResults.guide(taskKinds) : null);
-        }
-
         // Document standards belong to document/task execution, not every conversational message.
         // A chat can obtain relevant standards on demand through its scoped skill tools.
-        final String systemPrompt = basePrompt;
+        final String systemPrompt = instructions(agent, special, user);
 
         // Images are stored under the user message's id before it's appended, so a bad upload stores nothing.
         List<ImageAttachment> attached = new ArrayList<>(images.save(sessionId, userMessageId, uploads));
@@ -905,6 +891,82 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
     private static com.superagent.api.provider.ChatModelsDto.Model ownComputerModel(String id, String cli) {
         return new com.superagent.api.provider.ChatModelsDto.Model(id, cli, "local",
                 com.superagent.api.provider.ChatModelsDto.OWN_COMPUTER, null, null, List.of());
+    }
+
+    /**
+     * Starts the CLI {@code user}'s next message to this agent will run on, while they are still typing it, so it is
+     * up by the time they send (Qoder takes seconds to start). Only where that turn would go as prepared here: on
+     * their own computer, in the agent's current conversation, on the same model, with no reply running. Started in
+     * the background; false when there is nothing to start ahead.
+     */
+    public boolean prewarm(String agentId, String user, String pickedModel, String requestedEffort) {
+        Agent agent = agentStore.find(agentId).orElse(null);
+        ChatSession session = agent == null ? null : currentSession(agent.id()).orElse(null);
+        if (session == null || !canAccess(session, user) || liveTurns.containsKey(agent.id()) || shuttingDown
+                || personalRuns == null || !personalRuns.ownerOf(session.workspaceDir()).filter(user::equals).isPresent()) {
+            return false;
+        }
+        AgentTurnCustomizer special = customizers == null ? null
+                : customizers.orderedStream().filter(c -> c.handles(agent)).findFirst().orElse(null);
+        String model;
+        try {
+            model = pickedModel != null && cliOf(pickedModel).isPresent() ? pickedModel : resolveModel(agent, user);
+        } catch (RuntimeException e) {
+            return false; // no model to run: the message itself will say so
+        }
+        String runOn = runOn(user, agent.id());
+        if (memory.modelChanged(agent.id(), model) || (placement != null && (!placement.fits(session.workspaceDir(), runOn, user)
+                || !placement.usable(session.workspaceDir())))) {
+            return false; // that turn starts another conversation
+        }
+        AgentType agentType = cliOf(model).orElse(session.agentType());
+        AgentRunner runner = runners.get(agentType);
+        if (runner == null) {
+            return false;
+        }
+        String prewarmId = UUID.randomUUID().toString();
+        McpGrants.Grant grant = special != null ? special.openGrant(agent, user, session, prewarmId, CORE_TOOLS) // not a turn: counts none
+                : mcpGrants == null ? null
+                        : mcpGrants.openChat(user, agent.id(), session.id(), prewarmId, session.workspaceDir(), null);
+        Runnable release = grant == null ? () -> { } : () -> mcpGrants.close(grant);
+        try {
+            List<McpServerSpec> connected = connectors == null ? List.of() : connectors.mcpServersFor(user);
+            List<String> chatRepos = special == null ? chatRepositoryAccess(agent, session, user).paths() : List.of();
+            String agentSessionId = agentSessionIdFor(session, agentType);
+            String agentMemory = session.agentSessionId() == null ? chatMemoryContext(agent, prewarmId, user)
+                    : compactChat ? memory.chatMemory(agent) : memory.read(agent);
+            String effort = ReasoningEffort.check(agentType.cliName(), requestedEffort);
+            AgentRunRequest request = new AgentRunRequest(session.id(), agentSessionId, session.workspaceDir(), "", runModel(model),
+                    turnTools(agent, special, connected, grant != null, chatRepos),
+                    skipPermissions && (special == null || special.runsCommands(agent)),
+                    McpGrants.withServers(grant == null ? null : mcpGrants.mcpConfig(grant), connected),
+                    instructions(agent, special, user), List.of(), agentMemory, null, runEffort(agentType, effort));
+            if (!chatRepos.isEmpty()) {
+                request = request.withAddDirs(chatRepos);
+            }
+            AgentRunRequest ahead = personalRuns.onTheirAccount(request);
+            executor.execute(TenantContext.wrap(() -> runner.prewarmChat(ahead, release)));
+            return true;
+        } catch (RuntimeException e) {
+            release.run();
+            throw e;
+        }
+    }
+
+    /**
+     * A turn's instructions: the character, then its project's shared context (every turn, so a resumed session sees
+     * it current), then the index of the agent's skills (their full text is read on demand).
+     */
+    private String instructions(Agent agent, AgentTurnCustomizer special, String user) {
+        if (special != null) {
+            return special.systemPrompt(agent);
+        }
+        String skillIndex = skills.index(agent == null ? List.of() : skills.forAgent(agent.id(), agent.owner()), mcpGrants != null);
+        String requirementsNow = agent == null || requirementOverview == null ? null
+                : requirementOverview.forAgent(agent.id(), user).orElse(null);
+        return joinPrompt(joinPrompt(joinPrompt(joinPrompt(characterAndProject(agent, projects), requirementsNow), skillIndex),
+                        toolRules(mcpGrants != null)),
+                worksInTasks(agent) ? ChatTaskResults.guide(taskKinds) : null);
     }
 
     /** Display / tests without a payer: same as {@link #resolveModel(Agent, String)} with no user filter. */
@@ -1217,29 +1279,10 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         redactor.add(choice.credential());
         // The company's connectors, with the identity of whoever sent this message (their own authorizations).
         List<McpServerSpec> connected = connectors == null ? List.of() : connectors.mcpServersFor(user);
-        List<String> tools = allowedTools;
-        if (special != null) {
-            // The built-in tools only: the chat MCP tools belong to a CHAT grant, not this agent's own.
-            boolean shell = special.runsCommands(emitter.agent());
-            tools = new ArrayList<>(allowedTools.stream().filter(t -> !t.startsWith("mcp__") && (shell || !t.equals("Bash"))).toList());
-            tools.addAll(special.tools(emitter.agent()));
-        }
-        if (!connected.isEmpty()) {
-            tools = new ArrayList<>(tools);
-            tools.addAll(com.superagent.platform.connector.ConnectorService.toolPatterns(connected));
-        }
-        if (compactChat && grant != null) {
-            tools = new ArrayList<>(tools.stream().filter(t -> !t.startsWith("mcp__superagent__")).toList());
-            tools.add("mcp__superagent__internal");
-        }
         ChatRepositoryAccess repoAccess = special == null ? chatRepositoryAccess(emitter.agent(), session, user)
                 : new ChatRepositoryAccess(List.of(), null);
         List<String> chatRepos = repoAccess.paths();
-        if (!chatRepos.isEmpty() && special == null) {
-            tools = new ArrayList<>(tools);
-            if (!tools.contains("Edit")) tools.add("Edit");
-            if (!tools.contains("Write")) tools.add("Write");
-        }
+        List<String> tools = turnTools(emitter.agent(), special, connected, grant != null, chatRepos);
         String sent = special != null ? special.prompt(emitter.agent(), session, prompt)
                 : worksInTasks(emitter.agent()) ? taskResults.prompt(session.id(), prompt, emitter.agent().id(), user) : prompt;
         if (special == null && !chatRepos.isEmpty()) {
@@ -1257,13 +1300,9 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         }
         String promptHash = systemPrompt == null ? null : hashOf(systemPrompt);
         boolean injectPrompt = systemPrompt != null && !promptHash.equals(injectedPrompts.get(session.id()));
-        // local:<cli> runs the CLI's own default model, local:<cli>/<model> that model of its account (the CLI gets it).
-        String runModel = isOwnComputerModel(model) ? com.superagent.api.provider.ChatModelsDto.localModel(model) : model;
-        AgentRunRequest request = new AgentRunRequest(session.id(), agentSessionId, session.workspaceDir(), sent, runModel,
+        AgentRunRequest request = new AgentRunRequest(session.id(), agentSessionId, session.workspaceDir(), sent, runModel(model),
                 tools, skipPermissions && (special == null || special.runsCommands(emitter.agent())), McpGrants.withServers(grant == null ? null : mcpGrants.mcpConfig(grant), connected),
-                injectPrompt ? systemPrompt : null, attached, agentMemory, runCredential,
-                // Only where this attempt's CLI takes it (a model that couldn't run may have moved the turn to another).
-                ReasoningEffort.accepts(agentType.cliName(), effortFor(agentType.cliName(), emitter.effort())) ? effortFor(agentType.cliName(), emitter.effort()) : null);
+                injectPrompt ? systemPrompt : null, attached, agentMemory, runCredential, runEffort(agentType, emitter.effort()));
         if (special == null && !chatRepos.isEmpty()) request = request.withAddDirs(chatRepos);
         try {
             runOnce(runner, request, sink, cancellation, error, session, emitter.timer());
@@ -1427,6 +1466,46 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
     private String chatMemoryContext(Agent agent, String messageId, String user) {
         return compactChat ? memory.chatContext(agent, Set.of(messageId))
                 : memory.context(agent, Set.of(messageId), user);
+    }
+
+    /**
+     * The CLI's tools for a turn: the agent's own (a SuperAgent's built-in ones only), its connectors', the chat MCP
+     * ones behind one internal tool in a compact chat, and Edit / Write where it may change project repositories.
+     */
+    private List<String> turnTools(Agent agent, AgentTurnCustomizer special, List<McpServerSpec> connected, boolean granted,
+                                   List<String> chatRepos) {
+        List<String> tools = allowedTools;
+        if (special != null) {
+            // The built-in tools only: the chat MCP tools belong to a CHAT grant, not this agent's own.
+            boolean shell = special.runsCommands(agent);
+            tools = new ArrayList<>(allowedTools.stream().filter(t -> !t.startsWith("mcp__") && (shell || !t.equals("Bash"))).toList());
+            tools.addAll(special.tools(agent));
+        }
+        if (!connected.isEmpty()) {
+            tools = new ArrayList<>(tools);
+            tools.addAll(com.superagent.platform.connector.ConnectorService.toolPatterns(connected));
+        }
+        if (compactChat && granted) {
+            tools = new ArrayList<>(tools.stream().filter(t -> !t.startsWith("mcp__superagent__")).toList());
+            tools.add("mcp__superagent__internal");
+        }
+        if (!chatRepos.isEmpty() && special == null) {
+            tools = new ArrayList<>(tools);
+            if (!tools.contains("Edit")) tools.add("Edit");
+            if (!tools.contains("Write")) tools.add("Write");
+        }
+        return tools;
+    }
+
+    /** local:<cli> runs the CLI's own default model, local:<cli>/<model> that model of its account (the CLI gets it). */
+    private static String runModel(String model) {
+        return isOwnComputerModel(model) ? com.superagent.api.provider.ChatModelsDto.localModel(model) : model;
+    }
+
+    /** The effort for this attempt's CLI, only where it takes one (a model that couldn't run may have moved the turn). */
+    private String runEffort(AgentType agentType, String effort) {
+        String e = effortFor(agentType.cliName(), effort);
+        return ReasoningEffort.accepts(agentType.cliName(), e) ? e : null;
     }
 
     record ChatRepositoryAccess(List<String> paths, String reason) { }
