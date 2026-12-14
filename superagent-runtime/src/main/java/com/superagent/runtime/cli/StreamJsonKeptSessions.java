@@ -355,7 +355,7 @@ final class StreamJsonKeptSessions {
                     grants.release(token);
                 }
                 if (said) {
-                    // Each result reports that turn's own use (Qoder: per turn, unlike Claude Code's running totals).
+                    // Each result reports that turn's own use (Qoder CN's credits; unlike Claude Code's running totals).
                     Tokens.emit(sink, request.sessionId(), seq[0] + 1, parser.tokens(JsonLineCliRunner.modelOf(request)));
                 }
             }
