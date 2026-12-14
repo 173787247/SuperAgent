@@ -797,6 +797,21 @@ class PhoneLoginControllerTest {
         assertThat(opts2.get("phoneEnabled").asBoolean()).isTrue();
     }
 
+    /** A company's owner signs in as its admin, and stays signed in: what it was given is what it still holds. */
+    @Test
+    void theOwnerSignsInAsAnAdminAndStaysSignedIn() throws Exception {
+        String org = "owned-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        Instant now = Instant.now();
+        companies.save(new Company(org, "Owned Corp", true, null, now, now).withOwner("u-owner"));
+        TenantContext.run(org, () -> users.save(new User("u-owner", "owner", "Olivia Owner", Set.of("USER"),
+                true, encoder.encode("OwnerPass123!"), null, null, UserSource.LOCAL, now, now, false)));
+
+        MockHttpSession session = passwordLogin(org, "owner", "OwnerPass123!");
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(get("/api/v1/settings/login").session(session)).andExpect(status().isOk());
+        }
+    }
+
     private MockHttpSession passwordLogin(String org, String username, String password) throws Exception {
         MockHttpSession session = new MockHttpSession();
         mvc.perform(post("/api/v1/auth/login").session(session)
