@@ -1023,6 +1023,13 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
             if (own.isPresent()) {
                 return own.get();
             }
+            if (company.isEmpty() && placement != null && agent != null && payerUserId != null
+                    && com.superagent.worker.hub.RunLocations.MY_COMPUTER.equals(runOn(payerUserId, agent.id()))
+                    && !placement.theirComputerOnline(payerUserId)) {
+                // Set to run on their computer, which isn't here: say that, not that the company has no models.
+                throw new com.superagent.worker.hub.MyComputerOfflineException(
+                        com.superagent.worker.hub.WorkspacePlacement.notOnline(null));
+            }
             if (!company.isEmpty()) {
                 throw new ForbiddenException(
                         "可用的受管模型需要本公司配置对应 CLI 的 API Key：请管理员在「模型」里添加");
